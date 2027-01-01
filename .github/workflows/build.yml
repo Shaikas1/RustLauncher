@@ -35,7 +35,7 @@ jobs:
 
       - name: Install Android components
         run: |
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           cargo install cargo-ndk --locked
 
       - name: Create project files
