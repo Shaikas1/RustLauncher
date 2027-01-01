@@ -1,0 +1,295 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install Android components
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          cargo install cargo-ndk --locked
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/rustlauncher
+          mkdir -p app/src/main/rust/src
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "RustLauncher"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.rustlauncher"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.example.rustlauncher"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:label="Rust Launcher"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/rustlauncher/NativeEngine.kt <<'EOF'
+          package com.example.rustlauncher
+
+          object NativeEngine {
+              init {
+                  System.loadLibrary("rust_launcher")
+              }
+
+              @JvmStatic
+              external fun parseVersions(json: String): String
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/rustlauncher/MainActivity.kt <<'EOF'
+          package com.example.rustlauncher
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val output = TextView(this).apply {
+                      text = "اضغط الزر لعرض إصدارات Minecraft"
+                      textSize = 16f
+                      setPadding(24, 24, 24, 24)
+                  }
+
+                  val button = Button(this).apply {
+                      text = "تحميل الإصدارات"
+                  }
+
+                  val scroll = ScrollView(this).apply {
+                      addView(output)
+                  }
+
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(16, 48, 16, 16)
+                      addView(button)
+                      addView(
+                          scroll,
+                          LinearLayout.LayoutParams(
+                              LinearLayout.LayoutParams.MATCH_PARENT,
+                              0,
+                              1f
+                          )
+                      )
+                  }
+
+                  setContentView(layout)
+
+                  button.setOnClickListener {
+                      button.isEnabled = false
+                      output.text = "جارٍ تحميل الإصدارات..."
+
+                      thread {
+                          val result = try {
+                              val url = URL(
+                                  "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+                              )
+                              val connection = url.openConnection() as HttpURLConnection
+
+                              try {
+                                  connection.connectTimeout = 15000
+                                  connection.readTimeout = 15000
+
+                                  check(connection.responseCode == 200) {
+                                      "HTTP ${connection.responseCode}"
+                                  }
+
+                                  val json = connection.inputStream
+                                      .bufferedReader()
+                                      .use { it.readText() }
+
+                                  NativeEngine.parseVersions(json)
+                              } finally {
+                                  connection.disconnect()
+                              }
+                          } catch (e: Exception) {
+                              "تعذر التحميل: ${e.message}"
+                          }
+
+                          runOnUiThread {
+                              output.text = result
+                              button.isEnabled = true
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/rust/Cargo.toml <<'EOF'
+          [package]
+          name = "rust_launcher"
+          version = "0.1.0"
+          edition = "2021"
+
+          [lib]
+          crate-type = ["cdylib"]
+
+          [dependencies]
+          jni = "0.21"
+          serde_json = "1"
+          EOF
+
+          cat > app/src/main/rust/src/lib.rs <<'EOF'
+          use jni::{
+              objects::{JClass, JString},
+              sys::jstring,
+              JNIEnv,
+          };
+          use serde_json::Value;
+
+          #[no_mangle]
+          pub extern "system" fn Java_com_example_rustlauncher_NativeEngine_parseVersions(
+              mut env: JNIEnv,
+              _class: JClass,
+              input: JString,
+          ) -> jstring {
+              let result = (|| -> Result<String, String> {
+                  let json: String = env
+                      .get_string(&input)
+                      .map_err(|e| e.to_string())?
+                      .into();
+
+                  let data: Value =
+                      serde_json::from_str(&json).map_err(|e| e.to_string())?;
+
+                  let versions = data["versions"]
+                      .as_array()
+                      .ok_or("لم يتم العثور على الإصدارات")?;
+
+                  let lines: Vec<String> = versions
+                      .iter()
+                      .filter_map(|version| {
+                          let id = version["id"].as_str()?;
+                          let kind = version["type"].as_str().unwrap_or("unknown");
+                          Some(format!("{id} — {kind}"))
+                      })
+                      .take(100)
+                      .collect();
+
+                  Ok(lines.join("\n"))
+              })();
+
+              let text = result.unwrap_or_else(|e| format!("خطأ: {e}"));
+
+              match env.new_string(text) {
+                  Ok(output) => output.into_raw(),
+                  Err(_) => std::ptr::null_mut(),
+              }
+          }
+          EOF
+
+      - name: Build Rust library
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          cd app/src/main/rust
+          cargo ndk -t arm64-v8a -o "$GITHUB_WORKSPACE/app/src/main/jniLibs" build --release
+
+      - name: Build APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustLauncher-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
